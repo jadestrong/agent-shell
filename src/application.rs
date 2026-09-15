@@ -696,6 +696,35 @@ impl Application {
         }
     }
 
+    /// True when TEXT is already a single, complete fenced code block --
+    /// starting with a backtick fence (optionally tagged with a language)
+    /// and ending with a closing fence of at least the same length. Many
+    /// tools (e.g. Claude Code's `read`/`execute` results) pre-fence their
+    /// own output, so wrapping it in another fence would double it up.
+    fn is_self_fenced(text: &str) -> bool {
+        let Some(first) = text.lines().next() else {
+            return false;
+        };
+        let open_len = first.chars().take_while(|c| *c == '`').count();
+        if open_len < 3 {
+            return false;
+        }
+        let Some(last) = text.lines().next_back() else {
+            return false;
+        };
+        let close_len = last.chars().take_while(|c| *c == '`').count();
+        close_len >= open_len && last.trim() == "`".repeat(close_len)
+    }
+
+    /// Wraps TEXT in an inline code span, sized to avoid collision with any
+    /// backtick run already inside TEXT (same idea as the fenced-block
+    /// sizing below, just for a single-line span).
+    fn inline_code_span(text: &str) -> String {
+        let span_len = std::cmp::max(1, Self::longest_backtick_run(text) + 1);
+        let delimiter = "`".repeat(span_len);
+        format!("{delimiter}{text}{delimiter}")
+    }
+
     fn make_tool_call_entry(
         status: Option<&str>,
         title: Option<&str>,
@@ -706,8 +735,6 @@ impl Application {
         output: &str,
     ) -> String {
         let trimmed = output.trim();
-        let fence_len = std::cmp::max(3, Self::longest_backtick_run(trimmed) + 1);
-        let fence = "`".repeat(fence_len);
         let mut entry = String::new();
         entry.push_str(&format!(
             "\n\n### Tool Call [{}]: {}\n",
@@ -727,7 +754,10 @@ impl Application {
         }
         if let Some(command) = command {
             if !command.is_empty() {
-                entry.push_str(&format!("\n**Command:** {}", command));
+                entry.push_str(&format!(
+                    "\n**Command:** {}",
+                    Self::inline_code_span(command)
+                ));
             }
         }
         if let Some(parameters) = parameters {
@@ -736,12 +766,21 @@ impl Application {
             }
         }
         entry.push_str("\n\n");
-        entry.push_str(&fence);
-        entry.push('\n');
-        entry.push_str(trimmed);
-        entry.push('\n');
-        entry.push_str(&fence);
-        entry.push('\n');
+        if Self::is_self_fenced(trimmed) {
+            entry.push_str(trimmed);
+        } else {
+            let fence_len = std::cmp::max(3, Self::longest_backtick_run(trimmed) + 1);
+            let fence = "`".repeat(fence_len);
+            entry.push_str(&fence);
+            entry.push('\n');
+            entry.push_str(trimmed);
+            entry.push('\n');
+            entry.push_str(&fence);
+        }
+        // No trailing newline here: whatever comes next (another tool call,
+        // via its own leading `\n\n### Tool Call`, or a heading, via
+        // `start_transcript_section_if_needed`'s leading `\n\n`) already
+        // supplies its own separation. Adding one here would double it up.
         entry
     }
 
@@ -778,10 +817,14 @@ impl Application {
             .unwrap_or(serde_json::Value::Null);
         let text = Self::extract_text_from_value(&message);
         self.start_transcript_section_if_needed(session_id, "user_prompt", "User");
+        // Single trailing newline, not a blank line: the *next* heading's own
+        // leading `\n\n` (see `start_transcript_section_if_needed`) already
+        // guarantees separation from whatever follows, and doubling up here
+        // would produce 3 blank lines instead of 1.
         let body = if text.is_empty() {
-            "_(empty prompt)_\n\n".to_string()
+            "_(empty prompt)_\n".to_string()
         } else {
-            format!("{}\n\n", Self::indent_markdown_headers(text.trim()))
+            format!("{}\n", Self::indent_markdown_headers(text.trim()))
         };
         self.append_session_transcript(session_id, &body);
     }
@@ -4250,5 +4293,72 @@ mod tests {
     fn kind_display_name_title_cases_snake_case() {
         assert_eq!(Application::kind_display_name("execute"), "Execute");
         assert_eq!(Application::kind_display_name("switch_mode"), "Switch Mode");
+    }
+
+    // -- make_tool_call_entry: fenced output -------------------------------
+
+    #[test]
+    fn make_tool_call_entry_does_not_double_fence_pre_fenced_output() {
+        // Claude Code's `read`/`execute` results commonly arrive already
+        // wrapped in their own fence (e.g. a numbered file listing, or a
+        // ```console block); wrapping that in another fence produces
+        // adjacent ```` / ``` markers instead of one clean block.
+        let output = "```\n1\timport foo from 'bar';\n```";
+        let entry = Application::make_tool_call_entry(
+            Some("completed"),
+            Some("Read foo.ts"),
+            Some("read"),
+            None,
+            None,
+            None,
+            output,
+        );
+        assert_eq!(entry.matches("```").count(), 2, "entry:\n{entry}");
+        assert!(entry.contains(output), "entry:\n{entry}");
+    }
+
+    #[test]
+    fn make_tool_call_entry_still_fences_plain_output() {
+        let entry = Application::make_tool_call_entry(
+            Some("completed"),
+            Some("Execute"),
+            Some("execute"),
+            None,
+            Some("ls"),
+            None,
+            "file1.txt\nfile2.txt",
+        );
+        assert!(entry.contains("```\nfile1.txt\nfile2.txt\n```"), "entry:\n{entry}");
+    }
+
+    #[test]
+    fn make_tool_call_entry_wraps_command_in_inline_code_span() {
+        let entry = Application::make_tool_call_entry(
+            Some("completed"),
+            Some("Execute"),
+            Some("execute"),
+            None,
+            Some("grep -rn \"a|b\" . | head -5"),
+            None,
+            "",
+        );
+        assert!(
+            entry.contains("**Command:** `grep -rn \"a|b\" . | head -5`"),
+            "entry:\n{entry}"
+        );
+    }
+
+    #[test]
+    fn is_self_fenced_detects_matching_fence_pair() {
+        assert!(Application::is_self_fenced("```\ncode\n```"));
+        assert!(Application::is_self_fenced("```console\nout\n```"));
+        assert!(!Application::is_self_fenced("plain text"));
+        assert!(!Application::is_self_fenced("```\nunterminated"));
+    }
+
+    #[test]
+    fn inline_code_span_widens_delimiter_to_avoid_collision() {
+        assert_eq!(Application::inline_code_span("plain"), "`plain`");
+        assert_eq!(Application::inline_code_span("has ` backtick"), "``has ` backtick``");
     }
 }
