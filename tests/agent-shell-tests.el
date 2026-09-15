@@ -3432,6 +3432,67 @@ so the command must not append a second time."
           (should-not (agent-shell--prompt-select-session nil)))
       (kill-buffer other-buffer))))
 
+(ert-deftest agent-shell--transcript-summary-test ()
+  "Test `agent-shell--transcript-summary' extracts transcript metadata."
+  (let ((file (make-temp-file "agent-shell-transcript" nil ".md")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "# Agent Shell Transcript\n\n")
+            (insert "**Agent:** codex\n")
+            (insert "**Started:** 2026-09-11 12:34:56\n")
+            (insert "**Working Directory:** /tmp/project\n")
+            (insert "**Session ID:** session-1\n\n")
+            (insert "---\n\n")
+            (insert "## User (2026-09-11 12:35:00)\n\n")
+            (insert "Please inspect the transcript picker.\n"))
+          (should (equal (agent-shell--transcript-summary file)
+                         '(:agent "codex"
+                           :started "2026-09-11 12:34:56"
+                           :session-id "session-1"
+                           :preview "Please inspect the transcript picker."))))
+      (delete-file file))))
+
+(ert-deftest agent-shell--prompt-select-project-transcript-test ()
+  "Test `agent-shell--prompt-select-project-transcript' returns the selected file."
+  (let ((file-a (make-temp-file "agent-shell-transcript-a" nil ".md"))
+        (file-b (make-temp-file "agent-shell-transcript-b" nil ".md"))
+        selected-prompt selected-choices)
+    (unwind-protect
+        (progn
+          (with-temp-file file-a
+            (insert "# Agent Shell Transcript\n\n**Agent:** codex\n\n---\n"))
+          (with-temp-file file-b
+            (insert "# Agent Shell Transcript\n\n**Agent:** opencode\n\n---\n"))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (prompt choices &rest _)
+                       (setq selected-prompt prompt)
+                       (setq selected-choices choices)
+                       (car (car (last choices))))))
+            (should (equal (agent-shell--prompt-select-project-transcript
+                            (list file-a file-b))
+                           file-b))
+            (should (equal selected-prompt "Open project transcript: "))
+            (should (= (length selected-choices) 2))))
+      (delete-file file-a)
+      (delete-file file-b))))
+
+(ert-deftest agent-shell-open-project-transcript-test ()
+  "Test `agent-shell-open-project-transcript' visits the selected transcript."
+  (let ((file "/tmp/agent-shell-test-transcript.md")
+        opened)
+    (cl-letf (((symbol-function 'agent-shell--list-project-transcript-files)
+               (lambda () (list file)))
+              ((symbol-function 'agent-shell--prompt-select-project-transcript)
+               (lambda (files)
+                 (should (equal files (list file)))
+                 file))
+              ((symbol-function 'find-file)
+               (lambda (path)
+                 (setq opened path))))
+      (agent-shell-open-project-transcript)
+      (should (equal opened file)))))
+
 (ert-deftest agent-shell--validate-session-strategy-test ()
   "Test `agent-shell--validate-session-strategy' against every input.
 It accepts the supported values and rejects `new-deferred' along with
@@ -6206,6 +6267,57 @@ a real button."
     (should (equal "@/tmp/notes.org" (substring-no-properties link)))
     (should (get-text-property 0 'keymap link))
     (should (eq 'hand (get-text-property 0 'pointer link)))))
+
+(ert-deftest agent-shell--read-file-content-base64-encodes-raster-images-test ()
+  "Raster image files are sent as binary even without NUL bytes."
+  (let ((file (make-temp-file "agent-shell-image" nil ".png"))
+        (bytes "plain-looking-image-bytes"))
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert bytes)
+            (write-region (point-min) (point-max) file nil 'silent))
+          (cl-letf (((symbol-function 'agent-shell--image-type-to-mime)
+                     (lambda (_file) "image/png")))
+            (let ((content (agent-shell--read-file-content :file-path file)))
+              (should (equal "image/png" (map-elt content :mime-type)))
+              (should (map-elt content :base64-p))
+              (should (equal (base64-encode-string bytes t)
+                             (map-elt content :content))))))
+      (delete-file file))))
+
+(ert-deftest agent-shell--build-content-blocks-sends-image-data-test ()
+  "Image mentions send inline image data instead of a file URI."
+  (let ((file (make-temp-file "agent-shell-image" nil ".png"))
+        (bytes "plain-looking-image-bytes"))
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert bytes)
+            (write-region (point-min) (point-max) file nil 'silent))
+          (with-temp-buffer
+            (setq-local agent-shell--state
+                        '((:prompt-capabilities . ((:image . t)))))
+            (cl-letf (((symbol-function 'agent-shell-cwd)
+                       (lambda () temporary-file-directory))
+                      ((symbol-function 'agent-shell--resolve-path)
+                       #'identity)
+                      ((symbol-function 'agent-shell--image-type-to-mime)
+                       (lambda (_file) "image/png")))
+              (let* ((blocks (agent-shell--build-content-blocks
+                              (concat "look @" file)))
+                     (image-block (seq-find
+                                   (lambda (block)
+                                     (equal "image" (map-elt block 'type)))
+                                   blocks)))
+                (should image-block)
+                (should (equal "image/png" (map-elt image-block 'mimeType)))
+                (should (equal (base64-encode-string bytes t)
+                               (map-elt image-block 'data)))
+                (should-not (map-elt image-block 'uri))))))
+      (delete-file file))))
 
 (ert-deftest agent-shell--make-button-boxed-test ()
   "A boxed button decorates its text; an unboxed one does not."

@@ -8358,8 +8358,7 @@ Returns list of alists with :start, :end, and :path for each mention."
                      (string-prefix-p "image/" (map-elt file :mime-type)))
                 (push `((type . "image")
                         (data . ,(map-elt file :content))
-                        (mimeType . ,(map-elt file :mime-type))
-                        (uri . ,(concat "file://" resolved-path)))
+                        (mimeType . ,(map-elt file :mime-type)))
                       content-blocks))
                ;; Small enough, text file capabilities granted and embeddedContext supported
                ;; Use ContentBlock::Resource
@@ -8410,6 +8409,9 @@ Returns an alist with:
          (file-size (file-attribute-size (file-attributes file-path)))
          (mime-type (or (agent-shell--image-type-to-mime file-path)
                         (mailcap-extension-to-mime ext)))
+         (raster-image-p (and mime-type
+                              (string-prefix-p "image/" mime-type)
+                              (not (string= mime-type "image/svg+xml"))))
          (content-fields
           (unless shallow
             (let* ((raw-content (with-temp-buffer
@@ -8417,7 +8419,8 @@ Returns an alist with:
                                   (insert-file-contents-literally file-path)
                                   (buffer-string)))
                    ;; Same heuristic that git uses
-                   (is-binary (string-search "\0" raw-content))
+                   (is-binary (or raster-image-p
+                                  (string-search "\0" raw-content)))
                    (content (if is-binary
                                 (base64-encode-string raw-content t)
                               (decode-coding-string raw-content 'undecided t))))
@@ -8628,9 +8631,15 @@ Examples:
    (lambda (content-block)
      (let ((type (map-elt content-block 'type)))
        (cond
-        ((equal type "resource") (list (map-nested-elt content-block '(resource uri))))
-        ((equal type "resource_link") (list (map-elt content-block 'uri)))
-        ((equal type "image") (list (map-elt content-block 'uri)))
+        ((equal type "resource")
+         (when-let* ((uri (map-nested-elt content-block '(resource uri))))
+           (list uri)))
+        ((equal type "resource_link")
+         (when-let* ((uri (map-elt content-block 'uri)))
+           (list uri)))
+        ((equal type "image")
+         (when-let* ((uri (map-elt content-block 'uri)))
+           (list uri)))
         (t nil))))
    content-blocks))
 
