@@ -1247,6 +1247,7 @@ always go to Evil modes if you need to with ~C-z~).
 | n or TAB                                              | agent-shell-next-item                                   | Go to next item.                                                              |
 |                                                       | agent-shell-next-permission-button                      | Jump to the next button.                                                      |
 |                                                       | agent-shell-omp-start                                   | Start an interactive Oh My Pi (omp) agent shell.                              |
+|                                                       | agent-shell-open-project-transcript                     | Browse this project's transcript files and open one.                          |
 |                                                       | agent-shell-open-transcript                             | Open the transcript file for the current `agent-shell' buffer.                |
 |                                                       | agent-shell-openai-start-codex                          | Start an interactive Codex agent shell.                                       |
 |                                                       | agent-shell-opencode-start-agent                        | Start an interactive OpenCode agent shell.                                    |

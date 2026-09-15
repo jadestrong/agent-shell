@@ -686,7 +686,15 @@ and invoked with BUFFER as current."
                    :reason (acp--get params 'reason))
              (lambda (result) result)))
       ("session/list"
-       (list "acp/listSessions" nil (lambda (result) result)))
+       ;; agentName lets the proxy forward to the connected agent's own
+       ;; session/list (via SESSION-CAPABILITIES.list) when it supports it,
+       ;; falling back to the proxy's own tracking otherwise.
+       (let ((agent-name (or (map-elt client :agent-name)
+                             (error ":agent-name is required"))))
+         (list "acp/listSessions"
+               (list :agentName agent-name
+                     :cwd (acp--get params 'cwd))
+               (lambda (result) result))))
       ("session/resume"
        ;; The proxy relays this to the connected agent's own session/resume
        ;; (via SESSION-CAPABILITIES.resume); the client is already bound to
