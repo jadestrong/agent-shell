@@ -1112,7 +1112,10 @@ impl Application {
             }
             methods::CANCEL => self.handle_cancel(req.id.clone(), req.params.clone()).await,
             methods::LIST_AGENTS => self.handle_list_agents(req.id.clone()),
-            methods::LIST_SESSIONS => self.handle_list_sessions(req.id.clone()),
+            methods::LIST_SESSIONS => {
+                self.handle_list_sessions(req.id.clone(), req.params.clone())
+                    .await
+            }
             methods::LIST_PROJECT_SESSIONS => {
                 self.handle_list_project_sessions(req.id.clone(), req.params.clone())
             }
@@ -1765,7 +1768,65 @@ impl Application {
         }
     }
 
-    fn handle_list_sessions(&self, id: crate::msg::RequestId) -> Response {
+    /// Handles `session/list`, preferring the real agent-side capability
+    /// (`sessionCapabilities.list`) so results carry genuine `title`/
+    /// `updatedAt` and are correctly scoped to `cwd`.
+    ///
+    /// Falls back to this proxy's own in-memory session tracking (no
+    /// title/date, not scoped by cwd) when no `agentName` is given, the
+    /// agent isn't connected, doesn't support `session/list`, or the real
+    /// request fails. Always returns success, never an error: callers of
+    /// this method (e.g. agent-shell's list-and-load flow) have no failure
+    /// handler here and would otherwise hang indefinitely.
+    async fn handle_list_sessions(
+        &self,
+        id: crate::msg::RequestId,
+        params: serde_json::Value,
+    ) -> Response {
+        let cwd = params.get("cwd").and_then(|v| v.as_str());
+        let agent_name = params.get("agentName").and_then(|v| v.as_str());
+
+        if let Some(agent_name) = agent_name {
+            if let Some(agent) = self.agents.get(agent_name) {
+                let supports_list = agent
+                    .capabilities
+                    .get("sessionCapabilities")
+                    .and_then(|c| c.get("list"))
+                    .is_some_and(|v| !v.is_null());
+                if supports_list {
+                    let mut request = acp::schema::ListSessionsRequest::new();
+                    if let Some(cwd) = cwd {
+                        request = request.cwd(PathBuf::from(cwd));
+                    }
+                    let connection = agent.connection.clone();
+                    match connection.send_request(request).block_task().await {
+                        Ok(resp) => {
+                            let sessions: Vec<_> = resp
+                                .sessions
+                                .iter()
+                                .map(|s| {
+                                    serde_json::json!({
+                                        "sessionId": s.session_id.to_string(),
+                                        "cwd": s.cwd,
+                                        "title": s.title,
+                                        "updatedAt": s.updated_at,
+                                    })
+                                })
+                                .collect();
+                            return Response::new_ok(id, serde_json::json!({ "sessions": sessions }));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "session/list failed for agent '{}', falling back to local tracking: {}",
+                                agent_name,
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let sessions: Vec<_> = self
             .sessions
             .values()
@@ -3270,6 +3331,46 @@ mod tests {
                 for s in sessions {
                     assert_eq!(s["agentName"], "claude");
                 }
+            }
+            other => panic!("expected Response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_sessions_falls_back_to_local_tracking_when_agent_not_connected() {
+        let mut app = make_app();
+        let (tx, rx) = make_sender();
+
+        app.sessions.insert(
+            "sess-1".into(),
+            SessionState {
+                id: "sess-1".into(),
+                agent_name: "claude-code".into(),
+                status: SessionStatus::Active,
+                message_state: SessionMessageState::default(),
+            },
+        );
+
+        // agentName is given, but no such agent is connected -- must not
+        // error (agent-shell's list-and-load flow has no failure handler
+        // for this call and would hang forever waiting on a response).
+        let req = Request {
+            id: RequestId::from(32i64),
+            method: methods::LIST_SESSIONS.into(),
+            params: serde_json::json!({
+                "agentName": "claude-code",
+                "cwd": "/tmp"
+            }),
+        };
+        app.handle_request(req, &tx).await.unwrap();
+
+        let msg = rx.recv().unwrap();
+        match msg {
+            Message::Response(resp) => {
+                assert!(resp.error.is_none());
+                let sessions = resp.result.unwrap()["sessions"].as_array().unwrap().clone();
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0]["sessionId"], "sess-1");
             }
             other => panic!("expected Response, got {other:?}"),
         }

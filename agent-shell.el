@@ -1710,6 +1710,20 @@ is chosen."
                  (message "Couldn't list project sessions: %s" (map-elt err 'message)))))
 
 ;;;###autoload
+(defun agent-shell-open-project-transcript ()
+  "Browse this project's transcript files and open one.
+
+Reads transcript files from `.agent-shell/transcripts/' in the current
+project.  This only visits the transcript file; it does not resume or
+connect to the recorded agent session."
+  (interactive)
+  (condition-case nil
+      (when-let* ((file (agent-shell--prompt-select-project-transcript
+                         (agent-shell--list-project-transcript-files))))
+        (find-file file))
+    (quit nil)))
+
+;;;###autoload
 (defun agent-shell-prompt-compose ()
   "Compose an `agent-shell' prompt in a dedicated buffer.
 
@@ -3447,7 +3461,7 @@ Clears STATE's `:expanded-activity-group'."
               :above-last-prompt (not (agent-shell--active-requests-p state))))
            (agent-shell--cancel-idle-timer)
            (agent-shell--emit-event
-           :event 'tool-call-update
+            :event 'tool-call-update
             :data (list (cons :tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                         (cons :tool-call (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)))))))
            (let* ((diffs (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :diffs)))
@@ -8277,6 +8291,86 @@ agents, so the agent name is shown too."
           (map-elt session 'agentName)
           (file-name-nondirectory (or (map-elt session 'transcriptPath) ""))
           (or (map-elt session 'preview) "(no messages yet)")))
+
+(defun agent-shell--project-transcript-directory ()
+  "Return this project's transcript directory."
+  (expand-file-name ".agent-shell/transcripts"
+                    (file-name-as-directory
+                     (agent-shell--resolve-path (agent-shell-cwd)))))
+
+(defun agent-shell--list-project-transcript-files ()
+  "Return this project's transcript files, newest first."
+  (let ((dir (agent-shell--project-transcript-directory)))
+    (when (file-directory-p dir)
+      (sort (seq-filter #'file-regular-p
+                        (directory-files dir t "\\.md\\'"))
+            (lambda (a b)
+              (time-less-p (file-attribute-modification-time
+                            (file-attributes b))
+                           (file-attribute-modification-time
+                            (file-attributes a))))))))
+
+(defun agent-shell--transcript-header-field (line label)
+  "Return LINE's transcript header value after LABEL, or nil."
+  (when (string-prefix-p label line)
+    (string-trim (substring line (length label)))))
+
+(defun agent-shell--transcript-summary (file)
+  "Return a plist summary for transcript FILE.
+
+The summary includes `:agent', `:started', `:session-id', and `:preview'."
+  (let (agent started session-id preview past-header awaiting-user-body)
+    (with-temp-buffer
+      (insert-file-contents file nil 0 262144)
+      (goto-char (point-min))
+      (while (and (not preview) (not (eobp)))
+        (let ((line (buffer-substring-no-properties
+                     (line-beginning-position)
+                     (line-end-position))))
+          (if (not past-header)
+              (cond
+               ((let ((value (agent-shell--transcript-header-field line "**Agent:**")))
+                  (when value
+                    (setq agent value))))
+               ((let ((value (agent-shell--transcript-header-field line "**Started:**")))
+                  (when value
+                    (setq started value))))
+               ((let ((value (agent-shell--transcript-header-field line "**Session ID:**")))
+                  (when value
+                    (setq session-id value))))
+               ((string= (string-trim line) "---")
+                (setq past-header t)))
+            (if awaiting-user-body
+                (let ((trimmed (string-trim line)))
+                  (unless (string-empty-p trimmed)
+                    (setq preview (truncate-string-to-width trimmed 80 nil nil t))))
+              (when (string-prefix-p "## User" (string-trim-left line))
+                (setq awaiting-user-body t)))))
+        (forward-line 1)))
+    (list :agent (or agent "Unknown Agent")
+          :started (or started "")
+          :session-id session-id
+          :preview preview)))
+
+(defun agent-shell--project-transcript-choice-label (file)
+  "Format FILE as a project transcript picker label."
+  (let ((summary (agent-shell--transcript-summary file)))
+    (format "%-12s %-24s %s"
+            (plist-get summary :agent)
+            (file-name-nondirectory file)
+            (or (plist-get summary :preview) "(no messages yet)"))))
+
+(defun agent-shell--prompt-select-project-transcript (files)
+  "Prompt to pick one of FILES and return its file path, or nil."
+  (if (null files)
+      (progn (message "No project transcripts found.") nil)
+    (let* ((choices (mapcar (lambda (file)
+                              (cons (agent-shell--project-transcript-choice-label file)
+                                    file))
+                            files))
+           (selection (completing-read "Open project transcript: "
+                                       choices nil t)))
+      (map-elt choices selection))))
 
 (defun agent-shell--prompt-select-project-session (sessions)
   "Prompt to pick one of SESSIONS, as returned by `acp/listProjectSessions'.
